@@ -27,6 +27,7 @@
 #include <orbis/libkernel.h>
 
 #include <time.h>
+#include "build_stamp.h"   // GARLIC_BUILD: fecha del build y huella del model.idx que se empaqueto
 
 #include "api.h"
 #include "api_proto.h"
@@ -2063,6 +2064,7 @@ int main(void) {
     __libc.threads_minus_1 = 1;
     if (rename(LOG_FILE, LOG_PREV)) unlink(LOG_FILE);   // the last log of this app is kept, as LOG_PREV
     say("starting");
+    say("build: " GARLIC_BUILD);   // para confirmar que se esta ejecutando la build esperada
     boot_report();
     sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG);
     sceCommonDialogInitialize();

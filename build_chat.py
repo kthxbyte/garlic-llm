@@ -35,6 +35,8 @@ if "--test" in sys.argv:
 FULL = "--full" in sys.argv
 # the weights of the all-in-one package (the names the .idx files give, see weights_locate)
 FULL_MODELS = (["qwen3.5-4b-q4i.bin"] if "--4b" in sys.argv else ["qwen3.5-9b-q4s.bin", "qwen3.5-9b-mtp.bin"]) +     ["parakeet-v3-q4i.bin", "nemotron-3.5-asr-q4i.bin", "chatterbox-t3.bin", "chatterbox-s3gen-mf.bin"]
+if "--bonsai" in sys.argv:   # (local) solo el modelo ternario dentro del paquete; la voz sigue en /data
+    FULL_MODELS = ["bonsai-9b-q4s.bin"]
 CONTENT_ID = f"IV0000-{TITLE_ID}_00-PS4LOCALAICHAT{SUFFIX}"
 # BODY_NOTE: PkgTool sizes the PlayGo chunk hashes (4 bytes per 64 KiB of package) before it rounds the package body
 # (icon0.png, pic1.png, param.sfo and the PKG's own tables, about 153 KB) up to 512 KiB. When body and hashes together
@@ -49,6 +51,19 @@ MP_FLAGS = [f"-I{ROOT / 'chat' / 'py'}", f"-I{MP}", "-DNDEBUG", "-std=gnu99", "-
             "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable"]
 LIBS = ["-lc", "-lm", "-lkernel", "-lSceGnmDriver", "-lSceVideoOut", "-lScePad", "-lSceUserService", "-lSceSysmodule",
         "-lSceImeDialog", "-lSceCommonDialog", "-lSceAudioIn", "-lSceAudioOut", "-lSceSystemService", "-lSceNet"]
+
+
+def write_stamp():
+    """Sello de build: fecha, y la huella FNV del model.idx que se empaqueta (para saber que version corre)."""
+    import datetime
+    idx = ROOT / "chat" / "assets_9b" / "model.idx"
+    h = 2166136261
+    for byte in idx.read_bytes():
+        h = ((h ^ byte) * 16777619) & 0xFFFFFFFF
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M") + f" idx {h:08x}"
+    (ROOT / "chat" / "build_stamp.h").write_text(
+        "#pragma once\n// (generado por build_chat.py)\n#define GARLIC_BUILD \"" + stamp + "\"\n")
+    print(f"build: {stamp}")
 
 
 def compile_all():
@@ -151,6 +166,7 @@ def main():
         (PKGDIR / "models").mkdir()
         for name in FULL_MODELS:   # hard links: no second copy on the disk
             os.link(ROOT / "models" / name, PKGDIR / "models" / name)
+    write_stamp()
     link_and_sign(compile_all())
     sample = b.OO / "samples" / "hello_world"
     shutil.copy(sample / "sce_sys" / "about" / "right.sprx", PKGDIR / "sce_sys" / "about")

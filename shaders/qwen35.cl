@@ -27,7 +27,10 @@ void mul_sigmoid(global float* x, global const float* g, uint n) {
 //   q, k = l2norm(q), l2norm(k); q /= sqrt(128); beta = sigmoid(b); decay = exp(A * softplus(a + dt_bias))
 //   S *= decay;  delta = (v - S^T k) * beta;  S += k delta^T;  o = S^T q
 //   out = rmsnorm(o) * w * silu(z)
-// Value head h uses key head h / (n_vh / n_kh).
+// Value head h uses key head h % n_kh: llama.cpp REPEATS the k heads in turn (ggml_repeat_4d, and
+// iv1 % neq1 in the op), not in blocks. With h / (n_vh / n_kh) only head 0 matches, and since the
+// result is still plausible (31 of 32 value heads read another head's q|k) the text comes out
+// almost coherent. Checked against llama.cpp's dump: in turn, final_output and linear_attn_out match.
 
 #define DK 128
 #define DV 128
@@ -55,7 +58,7 @@ void delta_step(global const float* x, global const float* A, global const float
                 global const float* gw, global float* out, uint n_kh, uint n_vh, float eps) {
     local float qs[DK], ks[DK];
     local float red[256];
-    uint h = GID, t = LID, kh = h / (n_vh / n_kh);
+    uint h = GID, t = LID, kh = h % n_kh;
     uint kd = n_kh * DK, vd = n_vh * DV;
     global const float* vin = x + 2 * kd + h * DV;
     global const float* z = x + 2 * kd + vd + h * DV;

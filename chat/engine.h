@@ -152,6 +152,7 @@ typedef struct {
     int qwen35, neo;
     uint32_t pf_rows;
     uint32_t n_kh, n_vh, dk, dv, rope_dim, full_mask, im_start, im_end;
+    uint32_t perm_mode;   // (local) permutacion de cabezas v antes de wout: 0 ninguna, 1 tiled->grouped, 2 inversa
     uint32_t* layer_base;   // index in t[] of each layer's first tensor (attn_norm)
     int has_head;           // untied output head: the last tensor (Qwen3.5-9B), or the one before "ids"
     uint32_t head_idx;      // index of lm_head in t[] (0 = tied to the embedding)
@@ -208,6 +209,7 @@ typedef struct {
     struct { uint32_t fmt, rows, cols, r[2]; const GpuKernel* k[2]; } pf_mm[8];
     int pf_nmm;
     uint64_t x, xn, attn, hmlp, qkv, lin, o, gu, down, logits, last, history;
+    uint64_t signs;               // Bonsai: float[16384] en GPU, el vector de la Hadamard plegada en los pesos
     GpuKernel k[200];             // the kernels of kernels.bin
     int nk;
     const GpuKernel *k_embed, *k_rmsnorm, *k_qk, *k_attn, *k_attn_comb, *k_silu, *k_add, *k_mv, *k_sample;
@@ -220,6 +222,7 @@ typedef struct {
     // fastest kernel variant (swar_tune at start-up)
     int swar;
     const GpuKernel *k_qx8, *k_sumsplit, *k_swar[4][5], *k_swar3[4][5];   // q4s (fmt 6), q3s (fmt 8)
+    const GpuKernel *k_fwht;                                            // Bonsai: Hadamard de 4096 con signos
     uint64_t x8, dx8, init8, yp;
     uint64_t yp_rows;                            // the largest rows x 4 tokens x 4 parts the partial sums take
     struct { uint32_t rows, cols, fmt; uint8_t v[4]; } swar_tab[24];

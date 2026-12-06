@@ -9,3 +9,9 @@ toolchain/
 models/
 third_party/
 pc/fonts_libres/
+
+# Bonsai 9B: the model, the converted file, the reference dumps, the object files of the reference build
+_bonsai/
+.zigcache/
+# written by build_chat.py on every build
+chat/build_stamp.h

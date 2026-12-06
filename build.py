@@ -29,7 +29,11 @@ PS4_IP = os.environ.get("PS4_IP", "")
 FTP_PORT = int(os.environ.get("PS4_FTP_PORT") or 2121)
 
 CFLAGS = ["-target", "x86_64-freebsd-none", "-march=btver2", "-O2", "-fPIC", "-funwind-tables",
-          "-fno-stack-protector", "-fshort-wchar", "-nostdinc", "-isystem", str(OO / "include"), "-Wall", "-c"]
+          "-fno-stack-protector", "-fshort-wchar", "-nostdinc", "-I", str(OO / "include"), "-Wall", "-c"]
+# NOTE (local change): "-isystem" was replaced with "-I". With Zig 0.15/0.17 the driver searches its own
+# lib/include and lib/libc/include (FreeBSD, wchar_t = int) BEFORE any -isystem path, which clashes with
+# -fshort-wchar and with the SDK's musl header (bits/alltypes.h: wchar_t = unsigned short). -I is searched
+# before those built-in dirs, so the OpenOrbis musl headers win, as the build expects.
 
 
 ENV = dict(os.environ, DOTNET_ROLL_FORWARD="Major", OO_PS4_TOOLCHAIN=str(OO),

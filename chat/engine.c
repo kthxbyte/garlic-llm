@@ -8,8 +8,10 @@
 // for Qwen3.5, shaders/qwen35.cl, whose DeltaNet layers replace attention by conv + delta rule).
 
 #include "engine.h"
+#include "bonsai_signs.h"   // BONSAI_SIGNS: los 16384 signos de prism.hadamard (pesos plegados de Bonsai)
 
 #include <fcntl.h>
+#include <errno.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -54,6 +56,14 @@ int sceKernelIsNeoMode(void);
 void say(const char* fmt, ...);   // main.c
 static void mm_tune(Engine* e);   // (after engine_run)
 static void swar_tune(Engine* e);
+static void fwht_selftest(Engine* e);
+static int er_ok(Engine* e, uint32_t tok, float* dst);   // = fetch_row, declarado antes de usarlo
+static void matvec_probe(Engine* e);                     // autotest de w_in (capa 0)
+static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sample, float inv_temp,
+                 uint32_t seed);                         // (sonda de la capa 0)
+static int g_probe_layer;                                // -1 = apagado (definido mas abajo)
+static void begin(Engine* e);
+static int submit(Engine* e);
 static uint64_t pf_a_floats, pf_h_floats;   // sizes of the batched prompt's buffers (swar_tune uses them)
 #ifdef GARLIC_SPEC
 // speculative decoding with the MTP head (engine_spec.inc, at the end)
@@ -220,6 +230,18 @@ static int load_kernels(Engine* e, const char* dir) {
             }
         e->error[0] = 0;
     }
+    // Bonsai: pesos plegados con la Hadamard; el runtime la aplica a las activaciones (shaders/fwht.h)
+    e->k_fwht = kernel(e, "fwht4096");
+    if (e->k_fwht) {
+        e->signs = gpu_alloc(e, 16384 * 4);
+        if (e->signs) {
+            float* sg = (float*)(uintptr_t)e->signs;
+            for (int i = 0; i < 16384; i++) sg[i] = (float)BONSAI_SIGNS[i];
+        } else {
+            e->k_fwht = NULL;
+        }
+    }
+    if (!e->k_fwht) say("aviso: kernels.bin no trae fwht4096; este modelo necesita la Hadamard de Bonsai");
     if (e->cpu_embed) {
         e->k_mv3 = kernel(e, "matvec_q3i");
         e->k_mv38 = kernel(e, "matvec_q3i8");
@@ -329,6 +351,9 @@ static int load_index(Engine* e, const char* dir) {
         memcpy(&e->t[i].fmt, r + 32, 4);
         if (e->t[i].fmt == 6 || e->t[i].fmt == 8) e->swar = 1;   // q4s / q3s matrices: SWAR products (spec.h)
     }
+    uint32_t fnv = 2166136261u;   // huella del .idx que lleva ESTE paquete (se compara con el sello de build)
+    for (size_t i = 0; i < size; i++) fnv = (fnv ^ d[i]) * 16777619u;
+    say("model.idx: %u bytes, fnv %08x, %u tensores", (unsigned)size, fnv, e->n_tensors);
     free(d);
     e->head_idx = e->has_head ? e->n_tensors - 1 - vocab_map : 0;
     if (vocab_map && (e->t[e->n_tensors - 1].fmt != 7 || e->t[e->n_tensors - 1].rows != e->vocab)) {
@@ -514,7 +539,8 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
     e->history = gpu_alloc(e, 4096 * 4);
     // the batched prompt: q4i / q3i matrices (rows in tiles of 64), and e->pf_rows rows of each buffer
     uint64_t pf_wa = 0, pf_wh = 0;
-    for (uint32_t i = 0; e->pf && i < e->n_layers; i++) {
+    for (uint32_t i = 0; i < e->n_layers; i++) {   // (local) sin el "e->pf" delante: los tamanos hacen falta
+                                                   // tambien con el prompt token a token (el autotune los usa)
         uint32_t b = e->layer_base[i], full = e->full_mask >> i & 1;
         uint32_t m[4] = {b + (full ? 4 : 2), b + (full ? 5 : 7), b + (full ? 6 : 8), b + (full ? 7 : 9)};
         for (int j = 0; j < 4; j++) {
@@ -534,6 +560,10 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         e->pf_h = gpu_alloc(e, e->pf_rows * pf_wh * 4);
         if (!e->pf_h) e->pf = 0;
     }
+    // (local) el autotune de kernels SWAR usa pf_a/pf_h como scratch, y con el prompt token a token
+    // (garlic_pf.txt = 0) no se asignaban: la tabla de variantes quedaba vacia y matvec daba basura.
+    if (!e->pf_a) e->pf_a = gpu_alloc(e, (uint64_t)e->pf_rows * pf_wa * 4);
+    if (!e->pf_h) e->pf_h = gpu_alloc(e, (uint64_t)e->pf_rows * pf_wh * 4);
     e->model = gpu_alloc(e, e->weights_size);
     if (!e->model) {
         fail(e, "model does not fit in %u MiB", (unsigned)(e->mem_size >> 20));
@@ -564,9 +594,14 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         const Tensor* t = &e->t[e->n_tensors - 1];
         e->ids = malloc((size_t)t->rows * 4);
         int fi = open(e->weights_path, O_RDONLY);
-        int ok = e->ids && fi >= 0 && pread(fi, e->ids, (size_t)t->rows * 4, (off_t)t->off) == (ssize_t)t->rows * 4;
+        ssize_t got = -1;
+        if (e->ids && fi >= 0) got = pread(fi, e->ids, (size_t)t->rows * 4, (off_t)t->off);
+        int err = errno;
         if (fi >= 0) close(fi);
-        if (!ok) {
+        if (got != (ssize_t)t->rows * 4) {
+            say("ids: rows %u off %llu (off_t %lld) malloc %s fd %d got %lld errno %d", t->rows,
+                (unsigned long long)t->off, (long long)(off_t)t->off, e->ids ? "ok" : "NULL", fi,
+                (long long)got, err);
             fail(e, "cannot read the vocabulary table");
             return -1;
         }
@@ -582,13 +617,54 @@ int engine_init(Engine* e, const char* dir, ProgressFn progress, void* user) {
         }
         for (int i = 0; i < ROW_CACHE; i++) e->row_tag[i] = -1;
     }
+    // (local) permutacion de cabezas v antes de wout: se puede cambiar sin recompilar con
+    // /data/garlic_perm.txt (0 = ninguna, 1 = tiled->grouped, 2 = la inversa)
+    e->perm_mode = 1;
+    {
+        FILE* pf = fopen("/data/garlic_perm.txt", "r");
+        if (pf) {
+            int v = -1;
+            if (fscanf(pf, "%d", &v) == 1 && v >= 0 && v <= 2) e->perm_mode = (uint32_t)v;
+            fclose(pf);
+        }
+        say("permutacion gdn: %u", e->perm_mode);
+    }
     mm_tune(e);   // the batched prompt's product kernels, fastest per shape
     swar_tune(e);
+    say("swar: on %d, kernel %d, variantes %d, x8 %d, pf_a %d, pf_h %d, pf %d", e->swar, e->k_swar[0][0] != 0,
+        e->swar_n, e->x8 != 0, e->pf_a != 0, e->pf_h != 0, e->pf);
+    fwht_selftest(e);   // la Hadamard de Bonsai, contra la misma cuenta en CPU
+    if (e->cpu_embed) {   // el embedding de un token fijo, para compararlo con la misma cuenta en el PC
+        static float er[4096];
+        if (er_ok(e, 100, er) == 0) {
+            double n = 0;
+            for (int i = 0; i < e->hidden; i++) n += (double)er[i] * er[i];
+            say("emb test tok 100: %.6f %.6f %.6f %.6f  |e| %.5f", (double)er[0], (double)er[1],
+                (double)er[2], (double)er[3], sqrt(n));
+        } else {
+            say("emb test: no se pudo leer la fila");
+        }
+        matvec_probe(e);   // w_in de la capa 0 sobre esa misma fila
+        // una pasada de la capa 0 con el token 65717 ("Hola"), para comparar con llama.cpp
+        static float prow[4096];
+        if (er_ok(e, 65717, prow) == 0) {
+            memcpy((void*)(uintptr_t)e->staging, prow, (size_t)e->hidden * 4);
+            g_probe_layer = 0;
+            begin(e);
+            step(e, 0, 65717, 0, 0, 1.0f, 1u);
+            if (submit(e) == 0) say("sonda de la capa 0 lista (token 65717)");
+            g_probe_layer = -1;
+        } else {
+            say("sonda capa 0: no se pudo leer la fila 65717");
+        }
+    }
     engine_reset(e);
     return 0;
 }
 
 // Dequantized embedding row of token `tok` ("q4row": nibbles as q4, then fp16 scales) into dst.
+// La tabla viene en la base plegada de Bonsai; al final se devuelve a la primal (signos y transformada).
+static void bonsai_unrotate(float* x, uint32_t n);   // (mas abajo)
 static int fetch_row(Engine* e, uint32_t tok, float* dst) {
     const Tensor* t = &e->t[0];
     uint32_t cols = t->cols, rb = cols / 2 + cols / 16, slot = tok & (ROW_CACHE - 1);
@@ -612,7 +688,34 @@ static int fetch_row(Engine* e, uint32_t tok, float* dst) {
             dst[b * 32 + 16 + j] = ((float)(q[j] >> 4) - 8.0f) * d;
         }
     }
+    bonsai_unrotate(dst, cols);
     return 0;
+}
+
+static int er_ok(Engine* e, uint32_t tok, float* dst) { return fetch_row(e, tok, dst); }   // (autotest del embedding)
+
+// Sondas de la capa 0 contra llama.cpp: vuelca los mismos tensores que imprime llama-ref.exe
+// (linear_attn_qkv_mixed, attn_residual, l_out) para localizar la primera divergencia.
+static int g_probe_layer = -1;   // -1 = apagado
+static void begin(Engine* e);    // (definidas mas abajo)
+static int submit(Engine* e);
+
+static void probe_dump(Engine* e, const char* tag, uint64_t buf, uint32_t n) {
+    if (submit(e)) return;
+    const float* p = (const float*)(uintptr_t)buf;
+    say("T %-22s:", tag);
+    for (uint32_t i = 0; i < n && i < 6; i++) say("   %d %.6f", (int)i, (double)p[i]);
+    begin(e);
+}
+
+// Igual, pero leyendo un valor por CABEZA de valor (indice p * 128): el primero de cada cabeza no lo
+// mueve la permutacion de dentro de una cabeza, asi que este volcado es el que revela el orden de cabezas.
+static void probe_heads(Engine* e, const char* tag, uint64_t buf) {
+    if (submit(e)) return;
+    const float* p = (const float*)(uintptr_t)buf;
+    say("T %-22s:", tag);
+    for (int i = 0; i < 6; i++) say("   %d %.6f", i * 128, (double)p[i * 128]);
+    begin(e);
 }
 
 uint64_t engine_kv_lend(Engine* e, uint64_t* size) {
@@ -789,6 +892,31 @@ static void swar_mm(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n,
     }
 }
 
+static void matvec(Engine* e, uint32_t idx, uint64_t x, uint64_t y);
+static void fwht_gpu(Engine* e, uint64_t buf, uint32_t rows, uint32_t blocks, uint32_t perm);
+
+// w_in de las capas DeltaNet: las filas 0..12287 (attn_qkv y attn_gate) van PLEGADAS y por tanto leen la
+// entrada rotada; las ultimas 128 (ssm_beta | ssm_alpha) son primas y leen la entrada sin rotar. Una sola
+// matvec no puede mezclar las dos bases, asi que se hace en dos pasadas sobre el mismo tensor: primero la
+// cola (tesela 96) con la entrada tal cual, luego el resto con la entrada ya rotada.
+static void win_mm(Engine* e, uint32_t idx, uint64_t xn, uint64_t lin) {
+    Tensor save = e->t[idx];
+    uint32_t nb = save.cols / 32;
+    uint64_t wtile = (uint64_t)2048 * nb, stile = (uint64_t)256 * nb;
+    uint64_t tiles = save.rows / 128;
+    if (tiles > 96) {
+        e->t[idx].rows = (uint32_t)((tiles - 96) * 128);
+        e->t[idx].off = save.off + 96 * wtile;
+        e->t[idx].scales = save.scales + 96 * stile - 96 * wtile;
+        matvec(e, idx, xn, lin + 12288ull * 4);
+    }
+    fwht_gpu(e, xn, 1, e->hidden / 4096, 0);
+    e->t[idx] = save;
+    e->t[idx].rows = 12288;
+    matvec(e, idx, xn, lin);
+    e->t[idx] = save;
+}
+
 static void matvec(Engine* e, uint32_t idx, uint64_t x, uint64_t y) {
     const Tensor* t = &e->t[idx];
     uint64_t w = W(e, idx);
@@ -806,6 +934,35 @@ static void matvec(Engine* e, uint32_t idx, uint64_t x, uint64_t y) {
     dispatch(e, e->k_mv, args(e, "ppppu", w, w + t->scales, x, y, t->cols), t->rows / 4, 64);
 }
 
+// Bonsai: rota en el sitio la entrada de una matriz plegada (signos y despues H, como llama.cpp).
+// blocks = columnas / 4096 (3 en wdown); perm = 1 solo en la salida del Gated DeltaNet, que llega en orden tiled.
+static void fwht_gpu(Engine* e, uint64_t buf, uint32_t rows, uint32_t blocks, uint32_t perm) {
+    if (!e->k_fwht) return;          // (sin el kernel, mejor un aviso en el log que un puntero nulo)
+    // Los signos tienen dos vectores (sign_widths = [4096, 12288]): el de 4096 empieza en signs[0] y el
+    // de 12288 en signs[4096]. Con blocks > 1 (solo wdown, 12288 columnas) hay que desplazar la base,
+    // si no se rota con el vector equivocado y el FFN se desvia.
+    uint64_t signs = e->signs + (blocks > 1 ? 4096ull * 4 : 0);
+    dispatch(e, e->k_fwht, args(e, "ppuuu", buf, signs, rows, blocks, perm), rows * blocks, 256);
+}
+
+// La fila del embedding llega en la base plegada y hay que devolverla a la primal. Ojo al orden: aqui NO es la
+// inversa de los pesos. llama.cpp aplica a la fila la misma operacion que a una activacion, x = H (e' * s),
+// es decir los signos ANTES de la mariposa (llama-model.cpp, llama_mul_mat_hadamard sobre la tabla).
+static void bonsai_unrotate(float* x, uint32_t n) {
+    // La tabla viene plegada; para devolverla a la base primal va la transformada INVERSA, que para la
+    // entrada de un producto es (H D), pero la tabla es un "inverse_weight": D H, o sea H primero y luego
+    // los signos. Verificado contra llama.cpp: con signos primero la capa 0 da rms 1,15; con H primero, 0,0024.
+    for (uint32_t h = 1; h < n; h <<= 1)
+        for (uint32_t i = 0; i < n; i += 2 * h)
+            for (uint32_t j = 0; j < h; j++) {
+                float a = x[i + j], b = x[i + j + h];
+                x[i + j] = a + b;
+                x[i + j + h] = a - b;
+            }
+    for (uint32_t i = 0; i < n; i++) x[i] *= 0.015625f;                // / sqrt(4096)
+    for (uint32_t i = 0; i < n; i++) x[i] *= (float)BONSAI_SIGNS[i];   // y despues los signos
+}
+
 static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sample, float inv_temp,
                  uint32_t seed) {
     if (e->cpu_embed) {   // the CPU put this token's row in staging slot `slot`
@@ -821,22 +978,39 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
         // Gated DeltaNet:  attn_norm, mlp_norm, w_in, conv, A, dt_bias, gnorm, wout, wgu, wdown
         uint32_t b = e->layer_base[i];
         int full = e->full_mask >> i & 1;
+        int pf = (g_probe_layer >= 0 && (int)i == g_probe_layer);
         uint32_t mlp = b + (full ? 6 : 8);
         uint64_t kc = e->kc[i], vc = e->vc[i];
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", e->x, W(e, b), e->xn, e->hidden, (double)e->eps), 1, 256);
+        if (pf) probe_dump(e, "x_pre_norm", e->x, 6);
+        if (pf) probe_dump(e, "xn_post_norm", e->xn, 6);
         if (!full) {
             uint32_t vd = e->n_vh * e->dv;
-            matvec(e, b + 2, e->xn, e->lin);
+            // w_in NO se rota: en el modelo solo qkv y gate llevan la Hadamard plegada; ssm_beta y ssm_alpha
+            // quedan en la base primal y aqui van en la misma matvec. El conversor devuelve a la primal las
+            // 12288 filas plegadas (pc/patch del fichero), asi que w_in lee la entrada tal cual.
+            win_mm(e, b + 2, e->xn, e->lin);   // (local) qkv|gate plegadas + beta|alpha primas
+            if (pf) probe_dump(e, "linear_attn_qkv_mixed", e->lin, 6);
             dispatch(e, e->k_conv, args(e, "pppu", e->lin, W(e, b + 3), kc, (uint32_t)e->conv_n),
                      (uint32_t)(e->conv_n + 255) / 256, 256);
+            if (pf) {
+                probe_dump(e, "lin_q_silu", e->lin, 6);
+                probe_dump(e, "lin_v_silu", e->lin + 4096ull * 4, 6);
+            }
             dispatch(e, e->k_delta,
                      args(e, "ppppppuuf", e->lin, W(e, b + 4), W(e, b + 5), vc, W(e, b + 6), e->attn, e->n_kh,
                           e->n_vh, (double)e->eps),
                      e->n_vh, 256);
+            if (pf) probe_dump(e, "final_output", e->attn, 8);   // = final_output de llama.cpp (ya con puerta)
+            if (pf) probe_heads(e, "final_heads", e->attn);
+            fwht_gpu(e, e->attn, 1, vd / 4096, e->perm_mode);
+            if (pf) probe_heads(e, "attn_rot_heads", e->attn);
             matvec(e, b + 7, e->attn, e->o);
+            if (pf) probe_dump(e, "linear_attn_out", e->o, 8);
             (void)vd;
             goto mlp_block;
         }
+        fwht_gpu(e, e->xn, 1, e->hidden / 4096, 0);
         matvec(e, b + 4, e->xn, e->qkv);
         // attention in blocks of 64 positions (one group per block and kv head), then merge the blocks
         uint32_t blocks = pos / ATT_BLOCK + 1;
@@ -877,17 +1051,23 @@ static void step(Engine* e, uint32_t pos, uint32_t forced, uint32_t slot, int sa
             uint64_t gate = e->qkv + (uint64_t)(e->n_heads + 2 * e->n_kv) * e->head_dim * 4;
             dispatch(e, e->k_sig, args(e, "ppu", e->attn, gate, n), (n + 255) / 256, 256);
         }
+        fwht_gpu(e, e->attn, 1, (e->n_heads * e->head_dim) / 4096, 0);
         matvec(e, b + 5, e->attn, e->o);
     mlp_block:
         dispatch(e, e->k_add, args(e, "ppu", e->x, e->o, e->hidden), e->hidden / 256, 256);
+        if (pf) probe_dump(e, "attn_residual", e->x, 6);
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", e->x, W(e, b + 1), e->xn, e->hidden, (double)e->eps), 1, 256);
+        fwht_gpu(e, e->xn, 1, e->hidden / 4096, 0);
         matvec(e, mlp, e->xn, e->gu);
         dispatch(e, e->k_silu, args(e, "ppu", e->gu, e->hmlp, e->inter), (e->inter + 255) / 256, 256);
+        fwht_gpu(e, e->hmlp, 1, e->inter / 4096, 0);
         matvec(e, mlp + 1, e->hmlp, e->down);
         dispatch(e, e->k_add, args(e, "ppu", e->x, e->down, e->hidden), e->hidden / 256, 256);
+        if (pf) probe_dump(e, "l_out", e->x, 6);
     }
     if (sample) {
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", e->x, W(e, 1), e->xn, e->hidden, (double)e->eps), 1, 256);
+        fwht_gpu(e, e->xn, 1, e->hidden / 4096, 0);
         matvec(e, e->head_idx, e->xn, e->logits);
         // min-p 0.05: drop tokens under 5 % of the top token's probability (gap T * ln 20 in logits)
         double min_gap = inv_temp > 0.0f ? 2.9957 / inv_temp : 0.0;
@@ -1005,6 +1185,7 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
     if (sample) {   // as step(): the last token's final norm, the logits and the pick
         uint64_t xl = e->pf_x + (uint64_t)(n - 1) * H * 4;
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", xl, W(e, 1), e->xn, H, (double)e->eps), 1, 256);
+        fwht_gpu(e, e->xn, 1, e->hidden / 4096, 0);
         matvec(e, e->head_idx, e->xn, e->logits);
         double min_gap = inv_temp > 0.0f ? 2.9957 / inv_temp : 0.0;
         dispatch(e, e->k_sample, args(e, "pufuppuf", e->logits, e->vocab, (double)inv_temp, seed, e->last, e->history, 0,
@@ -1346,7 +1527,7 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
         uint64_t ny = (uint64_t)n * t.rows, stride = ny / 2048 + 1;
         double best = 1e9;
         uint32_t nsamp = 0;
-        e->swar_tab[ent].v[n - 1] = 1;
+        e->swar_tab[ent].v[n - 1] = 0;   // (local) si ninguna variante pasa el test, usar w4, que es la referencia
         o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
         for (int v = 0; v < 5; v++) {
             if (swar_split[v] > 1 && t.rows > e->yp_rows) continue;
@@ -1374,6 +1555,93 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
         o += snprintf(line + o, sizeof(line) - o, " -> %s;", names[e->swar_tab[ent].v[n - 1]]);
     }
     say("%s", line);
+}
+
+// Autotest del kernel de la Hadamard: 4096 valores conocidos por la GPU y la misma cuenta en CPU.
+// Un max|diff| grande aqui significa que el kernel (o los signos, o el dispatch) no hace lo que creemos,
+// y evita seguir probando a ciegas con el modelo entero.
+static void fwht_selftest(Engine* e) {
+    if (!e->k_fwht) return;
+    enum { N = 4096 };
+    uint64_t buf = gpu_alloc(e, N * 4);
+    if (!buf) {
+        say("fwht self-test: sin memoria");
+        return;
+    }
+    float* g = (float*)(uintptr_t)buf;
+    static float ref[N], src[N];
+    for (int i = 0; i < N; i++)
+        src[i] = (float)(((unsigned)(i * 2654435761u) >> 16) & 1023) / 512.0f - 1.0f;
+
+    // Los tres modos: 0 = sin permutar, 1 = tiled->grouped (la del Gated DeltaNet), 2 = la inversa.
+    // El modo 1 es el que usa ssm_out, y el unico que el modelo ejercita: si el kernel lo hace mal, el
+    // bloque DeltaNet da una salida plausible pero equivocada. Se compara contra la MISMA formula en CPU.
+    for (uint32_t mode = 0; mode <= 2; mode++) {
+        for (int i = 0; i < N; i++) {
+            uint32_t k = (uint32_t)i, j = k;
+            if (mode) {
+                uint32_t hd = k & 127u, p = (k >> 7) & 31u;
+                uint32_t h = mode == 2u ? ((p & 15u) << 1) + (p >> 4) : (p >> 1) + ((p & 1u) << 4);
+                j = hd + (h << 7);
+            }
+            g[i] = src[i];
+            ref[i] = src[j] * (float)BONSAI_SIGNS[k];     // permutar, luego los signos
+        }
+        for (uint32_t h = 1; h < N; h <<= 1)              // la mariposa, en CPU
+            for (uint32_t i = 0; i < N; i += 2 * h)
+                for (uint32_t j = 0; j < h; j++) {
+                    float a = ref[i + j], b = ref[i + j + h];
+                    ref[i + j] = a + b;
+                    ref[i + j + h] = a - b;
+                }
+        for (int i = 0; i < N; i++) ref[i] *= 0.015625f;
+
+        begin(e);
+        dispatch(e, e->k_fwht, args(e, "ppuuu", buf, e->signs, 1, 1, mode), 1, 256);
+        if (submit(e)) return;
+
+        float maxd = 0, maxr = 0;
+        for (int i = 0; i < N; i++) {
+            float d = fabsf(g[i] - ref[i]);
+            if (d > maxd) maxd = d;
+            if (fabsf(ref[i]) > maxr) maxr = fabsf(ref[i]);
+        }
+        say("fwht self-test perm %u: max|diff| %.3e (mayor %f) %s", mode, (double)maxd, (double)maxr,
+            maxd < 1e-4f * (maxr > 0 ? maxr : 1) ? "OK" : "MAL");
+    }
+}
+
+// Autotest de w_in: la matvec de la capa 0 sobre la fila del embedding del token 100 (la misma del test anterior).
+// En el PC se calcula lo mismo desde el .bin; si los numeros no cuadran, el fallo esta en la matvec o en el peso.
+static void matvec_probe(Engine* e) {
+    static float xh[4096];
+    if (er_ok(e, 100, xh)) return;
+    uint32_t rows = e->t[e->layer_base[0] + 2].rows;
+    uint64_t gx = gpu_alloc(e, (uint64_t)e->hidden * 4);
+    uint64_t gy = gpu_alloc(e, (uint64_t)rows * 4);
+    if (!gx || !gy) {
+        say("w_in test: sin memoria");
+        return;
+    }
+    memcpy((void*)(uintptr_t)gx, xh, (size_t)e->hidden * 4);
+    {
+        float* y0 = (float*)(uintptr_t)gy;
+        for (uint32_t i = 0; i < rows; i++) y0[i] = -12345.0f;   // centinela: si sobrevive, el kernel no escribio
+    }
+    begin(e);
+    matvec(e, e->layer_base[0] + 2, gx, gy);
+    if (submit(e)) return;
+    float* y = (float*)(uintptr_t)gy;
+    const float* dx = (const float*)(uintptr_t)e->dx8;
+    const float* x8 = (const float*)(uintptr_t)e->x8;
+    say("w_in test: dx8 %g x8 %.1f %.1f %.1f  centinela %s", (double)dx[0], (double)x8[0], (double)x8[1],
+        (double)x8[2], y[0] == -12345.0f ? "SIGUE (no escribio)" : "escrito");
+    double n = 0;
+    for (uint32_t i = 0; i < 12352 && i < rows; i++) n += (double)y[i] * y[i];
+    say("w_in test: %.6f %.6f %.6f %.6f  |y| %.5f   beta %.6f  alpha %.6f", (double)y[0], (double)y[1],
+        (double)y[2], (double)y[3], sqrt(n), (double)y[12288], (double)y[12320]);
+    say("w_in idx: 64 %.6f | 127 %.6f | 128 %.6f | 2205 %.6f", (double)y[64], (double)y[127],
+        (double)y[128], (double)y[2205]);
 }
 
 static void swar_tune(Engine* e) {

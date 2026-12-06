@@ -355,7 +355,7 @@ void delta_rows(global const float* x, global const float* A, global const float
                 global const float* gw, global float* out, uint n_kh, uint n_vh, float eps, uint ldx, uint rows) {
     local float qs[DK], ks[DK];
     local float red[256];
-    uint h = GID, t = LID, kh = h / (n_vh / n_kh);
+    uint h = GID, t = LID, kh = h % n_kh;
     uint kd = n_kh * DK, vd = n_vh * DV;
     uint vi = t & 127, k0 = (t >> 7) * 64;
     global float* S = S_all + (ulong)h * DK * DV + (ulong)k0 * DV + vi;
