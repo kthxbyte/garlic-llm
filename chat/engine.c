@@ -1711,16 +1711,25 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
         *next = engine_token_of(e, e->last_row);
         return 0;
     }
-    for (int i0 = 0; i0 < n; i0 += STEPS_PER_SUBMIT) {
-        int i1 = i0 + STEPS_PER_SUBMIT < n ? i0 + STEPS_PER_SUBMIT : n;
+    // The tokens a submission takes: at most STEPS_PER_SUBMIT (the staging rows), and as many as leave the command
+    // buffer and the arguments room. One token of the 27B's whole model queues ~43.000 dwords (64 layers, 32K), so a
+    // fixed 40 overflows the 4 MiB buffer: the core alone (62 layers, 16K, ~29.000) fit by little. A submission always
+    // takes at least one token, and one token is far below the room the watermark leaves.
+    for (int i0 = 0; i0 < n;) {
         begin(e);
-        if (e->cpu_embed)
-            for (int i = i0; i < i1; i++)
-                if (fetch_row(e, tokens[i], (float*)(uintptr_t)(e->staging + (uint64_t)(i - i0) * e->hidden * 4)))
-                    return -1;
-        for (int i = i0; i < i1; i++) step(e, pos0 + i, tokens[i], (uint32_t)(i - i0), i == n - 1, inv_temp, seed);
+        int i1 = i0;
+        while (i1 < n && i1 - i0 < (int)STEPS_PER_SUBMIT &&
+               (i1 == i0 || (e->ndw < e->dcb_cap - e->dcb_cap / 4 &&
+                             e->kargs_used < e->kargs_cap - e->kargs_cap / 4))) {
+            if (e->cpu_embed &&
+                fetch_row(e, tokens[i1], (float*)(uintptr_t)(e->staging + (uint64_t)(i1 - i0) * e->hidden * 4)))
+                return -1;
+            step(e, pos0 + i1, tokens[i1], (uint32_t)(i1 - i0), i1 == n - 1, inv_temp, seed);
+            i1++;
+        }
         if (submit(e)) return -1;
         gpu += e->last_gpu_seconds;
+        i0 = i1;
     }
     e->last_gpu_seconds = gpu;
     e->last_row = *(volatile uint32_t*)(uintptr_t)e->last;
